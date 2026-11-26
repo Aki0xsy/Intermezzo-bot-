@@ -9,6 +9,9 @@
 import asyncio
 import html
 import logging
+import os
+import re
+import signal
 from datetime import datetime, timezone
 from aiohttp import web
 
@@ -64,8 +67,18 @@ class RegStates(StatesGroup):
 
 
 class PasswordStates(StatesGroup):
-    set_password = State()      # после одобрения заявки
-    change_password = State()   # смена из профиля
+    set_password = State()
+    change_password = State()
+
+class ExtraStates(StatesGroup):
+    change_nick = State()
+    support = State()
+    admin_find = State()
+    admin_nick = State()
+    admin_password = State()
+    admin_duration = State()
+    admin_reason = State()
+    ticket_reply = State()
 
 
 STEPS = [
@@ -95,6 +108,7 @@ def main_menu_kb(user_id: int | None = None) -> InlineKeyboardMarkup:
         b.button(text="🔒 Аккаунт заблокирован", callback_data="restore_req")
     elif not reg or reg["status"] == "rejected":
         b.button(text="📝 Заполнить заявку", callback_data="start_reg")
+    b.button(text="🆘 Поддержка", callback_data="support")
     b.button(text="ℹ️ О сервере", callback_data="about_server")
     b.adjust(1)
     return b.as_markup()
@@ -139,7 +153,9 @@ def restore_kb() -> InlineKeyboardMarkup:
 def profile_kb() -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     b.button(text="🔄 Обновить", callback_data="profile")
+    b.button(text="✏️ Изменить ник", callback_data="change_nick")
     b.button(text="🔑 Сменить пароль", callback_data="change_password")
+    b.button(text="🆘 Поддержка", callback_data="support")
     b.adjust(1)
     return b.as_markup()
 
@@ -532,7 +548,14 @@ async def _save_password(message: Message, state: FSMContext, first_time: bool) 
     if not ok:
         await message.answer(f"❌ {result}\n\nПопробуй ещё раз:", reply_markup=cancel_kb())
         return
-    if not storage.set_password(message.from_user.id, result):
+    if not first_time:
+        wait = storage.cooldown_remaining(message.from_user.id, "password")
+        if wait:
+            await state.clear()
+            await message.answer(f"⏳ Пароль можно будет изменить через {_fmt_wait(wait)}.", reply_markup=main_menu_kb(message.from_user.id))
+            return
+    if not (storage.set_password(message.from_user.id, result) if first_time else storage.change_password(message.from_user.id, result)):
+
         await state.clear()
         await message.answer("⚠️ Пароль можно задать только после одобрения заявки.",
                              reply_markup=main_menu_kb(message.from_user.id))
@@ -543,7 +566,7 @@ async def _save_password(message: Message, state: FSMContext, first_time: bool) 
     except Exception:  # noqa: BLE001
         pass
     reg = storage.get_by_telegram(message.from_user.id)
-    await sheets.update_row(message.from_user.id, {11: result})
+    # Пароли не записываем в Google Sheets: там они хранились бы открытым текстом.
     try:
         await server.push_password(reg["minecraft_nick"], result)
     except Exception as e:  # noqa: BLE001
@@ -573,7 +596,7 @@ async def _profile_text(reg) -> str:
     return (
         "👤 <b>Профиль</b>\n\n"
         f"⛏️ Ник: <b>{_e(reg['minecraft_nick'])}</b>\n"
-        f"🔑 Пароль: <code>{_e(password) if password else 'не задан'}</code>\n"
+        f"🔑 Пароль: {'задан' if password else 'не задан'}\n"
         f"📡 Статус на сервере: {online_line}"
     )
 
@@ -688,40 +711,6 @@ async def cb_admin_block(callback: CallbackQuery, bot: Bot) -> None:
     await _safe_answer(callback, "Заблокирован")
 
 
-@router.message(Command("block"), ADMIN_ONLY)
-async def cmd_block(message: Message, command: CommandObject, bot: Bot) -> None:
-    nick = (command.args or "").strip().lstrip("@")
-    reg = storage.get_by_nick(nick) if nick else None
-    if not reg:
-        await message.answer("Использование: /block <ник Minecraft>\nИгрок с таким ником не найден.")
-        return
-    until = await _do_block(bot, reg, message.from_user)
-    await message.answer(
-        f"🔒 {_e(reg['minecraft_nick'])} заблокирован до {until} UTC." if until
-        else f"Нельзя заблокировать: статус {_e(reg['status'])} (блокируются только одобренные)."
-    )
-
-
-@router.message(Command("unblock"), ADMIN_ONLY)
-async def cmd_unblock(message: Message, command: CommandObject, bot: Bot) -> None:
-    nick = (command.args or "").strip().lstrip("@")
-    reg = storage.get_by_nick(nick) if nick else None
-    if not reg or not storage.unblock(reg["id"]):
-        await message.answer("Использование: /unblock <ник Minecraft>\nЗаблокированный игрок с таким ником не найден.")
-        return
-    await sheets.update_row(reg["telegram_id"], {9: "approved", 12: f"снята вручную ({_who(message.from_user)})"})
-    try:
-        await server.set_blocked(reg["minecraft_nick"], False)
-    except Exception as e:  # noqa: BLE001
-        log.warning("server.set_blocked failed: %s", e)
-    try:
-        await bot.send_message(reg["telegram_id"], "🔓 Блокировка снята администратором.",
-                               reply_markup=main_menu_kb(reg["telegram_id"]))
-    except Exception as e:  # noqa: BLE001
-        log.warning("Не удалось уведомить игрока: %s", e)
-    await message.answer(f"🔓 {_e(reg['minecraft_nick'])} разблокирован.")
-
-
 @router.callback_query(F.data == "restore_req")
 async def cb_restore_req(callback: CallbackQuery, bot: Bot) -> None:
     uid = callback.from_user.id
@@ -823,6 +812,144 @@ async def _expiry_notifier(bot: Bot) -> None:
         except Exception:  # noqa: BLE001
             log.exception("expiry notifier error")
         await asyncio.sleep(60)
+
+
+
+def _fmt_wait(seconds: int) -> str:
+    days, rem = divmod(max(0, seconds), 86400); hours, rem = divmod(rem, 3600); minutes = rem // 60
+    return ", ".join(x for x in (f"{days} дн." if days else "", f"{hours} ч" if hours else "", f"{minutes} мин" if minutes else "") if x) or "меньше минуты"
+
+@router.callback_query(F.data == "change_nick")
+async def cb_change_nick(callback: CallbackQuery, state: FSMContext):
+    reg=storage.get_by_telegram(callback.from_user.id)
+    if not reg or reg["status"]!="approved": await _safe_answer(callback,"Аккаунт не активен.",show_alert=True); return
+    wait=storage.cooldown_remaining(callback.from_user.id,"login")
+    if wait: await _safe_answer(callback,f"Смена ника доступна через {_fmt_wait(wait)}.",show_alert=True); return
+    await state.clear(); await state.set_state(ExtraStates.change_nick)
+    await callback.message.answer("⛏️ Введи новый ник Minecraft (3–16 символов, латиница, цифры, _). Это будет новый логин для входа.",reply_markup=cancel_kb())
+    await _safe_answer(callback)
+
+@router.message(ExtraStates.change_nick)
+async def do_change_nick(message: Message,state:FSMContext):
+    ok,nick=validate_minecraft_nick(message.text or "")
+    if not ok: await message.answer("❌ "+nick); return
+    if storage.check_duplicate_minecraft_nick(nick): await message.answer("❌ Этот ник уже занят."); return
+    reg=storage.get_by_telegram(message.from_user.id)
+    if not reg or reg["status"]!="approved": await state.clear(); await message.answer("Аккаунт не активен."); return
+    done,why=storage.rename_player(message.from_user.id,nick)
+    if not done: await message.answer("Не удалось изменить ник: "+why); return
+    await state.clear()
+    await message.answer(f"✅ Ник и логин авторизации изменены на <b>{_e(nick)}</b>. Старый ник больше не подходит для входа.",parse_mode=ParseMode.HTML,reply_markup=main_menu_kb(message.from_user.id))
+
+@router.callback_query(F.data == "support")
+async def cb_support(callback:CallbackQuery,state:FSMContext):
+    await state.clear(); await state.set_state(ExtraStates.support)
+    await callback.message.answer("🆘 Опиши проблему одним сообщением. Не отправляй пароль.",reply_markup=cancel_kb())
+    await _safe_answer(callback)
+
+@router.message(ExtraStates.support)
+async def create_support(message:Message,state:FSMContext,bot:Bot):
+    body=(message.text or "").strip()
+    if not body or len(body)>3000: await message.answer("Сообщение должно содержать от 1 до 3000 символов."); return
+    reg=storage.get_by_telegram(message.from_user.id)
+    tid=storage.create_ticket(message.from_user.id,message.from_user.username,reg["minecraft_nick"] if reg else None,body)
+    await state.clear()
+    await message.answer(f"✅ Обращение #{tid} отправлено поддержке.",reply_markup=main_menu_kb(message.from_user.id))
+    for aid in config.ADMIN_IDS:
+        try:
+            await bot.send_message(aid,f"🆘 <b>Обращение #{tid}</b>\nИгрок: <code>{message.from_user.id}</code> @{_e(message.from_user.username or '—')}\nНик: {_e(reg['minecraft_nick'] if reg else '—')}\n\n{_e(body)}\n\nОтвет: /reply {tid} текст\nЗакрыть: /close_ticket {tid}",parse_mode=ParseMode.HTML)
+        except Exception: log.exception("support notify failed")
+
+@router.message(Command("admin"), ADMIN_ONLY)
+async def admin_menu(message:Message):
+    await message.answer("🛠 <b>Администрирование</b>\n/block ID|@username|ник [1h|1d|1mo|12h|3d] [причина]\n/unblock ID|@username|ник\n/blocked — активные блокировки\n/rename ID|@username новый_ник\n/setpass ID|@username новый_пароль\n/reply ID_обращения текст\n/close_ticket ID\n/restart — перезапуск процесса",parse_mode=ParseMode.HTML)
+
+@router.message(Command("blocked"), ADMIN_ONLY)
+async def admin_blocked(message:Message):
+    rows=storage.active_blocks()
+    if not rows: await message.answer("Активных блокировок нет."); return
+    lines=["🔒 <b>Заблокированные игроки</b>"]
+    for r in rows[:50]: lines.append(f"• {_e(r['minecraft_nick'])} | TG {r['telegram_id']} | до {r['blocked_until']} UTC | {_e(r['block_reason'] or 'без причины')}")
+    await message.answer("\n".join(lines),parse_mode=ParseMode.HTML)
+
+@router.message(Command("block"), ADMIN_ONLY)
+async def admin_timed_block(message:Message,command:CommandObject,bot:Bot):
+    parts=(command.args or "").split(maxsplit=2)
+    if len(parts)<2: await message.answer("Формат: /block ID|@username|ник 1h|1d|1mo [причина]"); return
+    target,duration=parts[0],parts[1].lower(); reason=parts[2] if len(parts)>2 else None
+    match=re.fullmatch(r"(\d+)(h|d|mo)",duration)
+    if not match or int(match.group(1))<1: await message.answer("Срок: 1h, 1d, 1mo, 12h, 3d и т.п."); return
+    n,unit=int(match.group(1)),match.group(2); sql=f"+{n} {'hours' if unit=='h' else 'days' if unit=='d' else 'months'}"
+    reg=storage.find_player(target) or storage.get_by_nick(target.lstrip('@'))
+    if not reg: await message.answer("Игрок не найден."); return
+    if not storage.block_for(reg['id'],message.from_user.id,sql,reason): await message.answer("Не удалось применить блокировку."); return
+    fresh=storage.get_by_id(reg['id']); await message.answer(f"🔒 { _e(fresh['minecraft_nick']) } заблокирован до {fresh['blocked_until']} UTC.",parse_mode=ParseMode.HTML)
+    try: await bot.send_message(reg['telegram_id'],f"🔒 Аккаунт ограничен администрацией до {fresh['blocked_until']} UTC. Причина: {reason or 'не указана'}")
+    except Exception: pass
+
+@router.message(Command("unblock"), ADMIN_ONLY)
+async def admin_unblock(message:Message,command:CommandObject,bot:Bot):
+    target=(command.args or "").strip()
+    reg=storage.find_player(target) or storage.get_by_nick(target.lstrip("@"))
+    if not reg or not storage.unblock(reg["id"]): await message.answer("Игрок не найден или не заблокирован."); return
+    await message.answer(f"🔓 { _e(reg['minecraft_nick']) } разблокирован.",parse_mode=ParseMode.HTML)
+    try: await bot.send_message(reg["telegram_id"],"🔓 Администрация сняла блокировку с твоего аккаунта.")
+    except Exception: pass
+
+@router.message(Command("rename"), ADMIN_ONLY)
+async def admin_rename(message:Message,command:CommandObject,bot:Bot):
+    parts=(command.args or "").split(maxsplit=1)
+    if len(parts)!=2: await message.answer("Формат: /rename ID|@username новый_ник"); return
+    reg=storage.find_player(parts[0]) or storage.get_by_nick(parts[0])
+    ok,nick=validate_minecraft_nick(parts[1])
+    if not reg or not ok or storage.check_duplicate_minecraft_nick(nick): await message.answer("Игрок не найден, ник некорректен или уже занят."); return
+    done,why=storage.rename_player(reg['telegram_id'],nick)
+    await message.answer("✅ Ник изменён." if done else f"❌ Не удалось: {why}")
+    if done:
+        try: await bot.send_message(reg['telegram_id'],f"Администрация изменила твой ник Minecraft и логин авторизации на {nick}.")
+        except Exception: pass
+
+@router.message(Command("setpass"), ADMIN_ONLY)
+async def admin_setpass(message:Message,command:CommandObject,bot:Bot):
+    parts=(command.args or "").split(maxsplit=1)
+    if len(parts)!=2: await message.answer("Формат: /setpass ID|@username новый_пароль"); return
+    reg=storage.find_player(parts[0])
+    ok,pwd=validate_password(parts[1])
+    if not reg or not ok: await message.answer("Игрок не найден или пароль не соответствует требованиям."); return
+    if not storage.change_password(reg['telegram_id'],pwd): await message.answer("Не удалось изменить пароль."); return
+    try: await message.delete()
+    except Exception: pass
+    await message.answer("✅ Пароль изменён. Значение не выводилось в чат.")
+    try: await bot.send_message(reg['telegram_id'],"Администрация принудительно изменила пароль твоего аккаунта. Новый пароль передан тебе отдельно через администратора.")
+    except Exception: pass
+
+@router.message(Command("reply"), ADMIN_ONLY)
+async def admin_reply(message:Message,command:CommandObject,bot:Bot):
+    parts=(command.args or "").split(maxsplit=1)
+    if len(parts)!=2 or not parts[0].isdigit(): await message.answer("Формат: /reply ID_обращения текст"); return
+    tid=int(parts[0]); ticket=storage.get_ticket(tid)
+    if not ticket or not storage.add_ticket_message(tid,message.from_user.id,True,parts[1]): await message.answer("Обращение не найдено или закрыто."); return
+    try: await bot.send_message(ticket['telegram_id'],f"💬 Ответ поддержки по обращению #{tid}:\n\n{parts[1]}")
+    except Exception: await message.answer("Ответ сохранён, но доставить его игроку не удалось."); return
+    await message.answer("✅ Ответ отправлен.")
+
+@router.message(Command("close_ticket"), ADMIN_ONLY)
+async def admin_close_ticket(message:Message,command:CommandObject):
+    tid=(command.args or "").strip()
+    await message.answer("✅ Обращение закрыто." if tid.isdigit() and storage.close_ticket(int(tid)) else "Обращение не найдено или уже закрыто.")
+
+@router.message(Command("restart"), ADMIN_ONLY)
+async def admin_restart(message:Message):
+    kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Да, перезапустить",callback_data="admin_restart_yes"),InlineKeyboardButton(text="Отмена",callback_data="admin_restart_no")]])
+    await message.answer("Перезапустить процесс бота?",reply_markup=kb)
+
+@router.callback_query(F.data.in_({"admin_restart_yes","admin_restart_no"}))
+async def admin_restart_cb(callback:CallbackQuery):
+    if callback.from_user.id not in config.ADMIN_IDS: await _safe_answer(callback,"Нет доступа",show_alert=True); return
+    if callback.data.endswith("no"): await callback.message.edit_text("Перезапуск отменён."); await _safe_answer(callback); return
+    await callback.message.edit_text("♻️ Перезапускаю процесс. Хостинг должен автоматически поднять его снова.")
+    await _safe_answer(callback)
+    asyncio.get_running_loop().call_later(1.0, lambda: os.kill(os.getpid(), signal.SIGTERM))
 
 
 @router.callback_query()

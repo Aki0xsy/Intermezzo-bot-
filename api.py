@@ -41,7 +41,14 @@ def is_online(nick: str) -> bool | None:
 
 
 def _status_of(reg) -> str:
-    return reg["status"] if reg and reg["status"] in ("pending", "approved", "blocked") else "none"
+    if not reg or reg["status"] not in ("pending", "approved", "blocked"):
+        return "none"
+    if reg["status"] == "blocked" and reg["blocked_until"]:
+        # Истёкшая блокировка автоматически возвращает аккаунт в approved.
+        if storage.is_block_expired(reg):
+            storage.unblock(reg["id"])
+            return "approved"
+    return reg["status"]
 
 
 @web.middleware

@@ -43,9 +43,20 @@ def init_db(db_path: Path | None = None) -> None:
             ("blocked_until", "TEXT"), ("blocked_by", "TEXT"),
             ("restore_status", "TEXT"),                 # NULL / requested / denied
             ("expiry_notified", "INTEGER NOT NULL DEFAULT 0"),
+            ("login_changed_at", "TEXT"), ("password_changed_at", "TEXT"), ("block_reason", "TEXT"),
         ):
             if col not in cols:
                 conn.execute(f"ALTER TABLE registrations ADD COLUMN {col} {typ}")
+        conn.execute("""CREATE TABLE IF NOT EXISTS support_tickets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL,
+            telegram_username TEXT, minecraft_nick TEXT, message TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS support_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL,
+            sender_id INTEGER NOT NULL, is_admin INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY(ticket_id) REFERENCES support_tickets(id))""")
         conn.commit()
 
 
@@ -141,7 +152,7 @@ def set_password(telegram_id: int, password: str, db_path: Path | None = None) -
     init_db(db_path)
     with closing(get_conn(db_path)) as conn:
         cur = conn.execute(
-            "UPDATE registrations SET password = ? WHERE telegram_id = ? AND status = 'approved'",
+            "UPDATE registrations SET password = ?, password_changed_at = datetime('now') WHERE telegram_id = ? AND status = 'approved'",
             (password, telegram_id),
         )
         conn.commit()
@@ -259,3 +270,53 @@ def restore_from_rows(rows: list[list[str]], db_path: Path | None = None) -> int
                 continue
         conn.commit()
     return added
+
+
+# Расширенные функции аккаунтов и поддержки
+def find_player(identifier: str, db_path: Path | None = None):
+    value=(identifier or "").strip().lstrip("@")
+    if value.isdigit(): return _one("SELECT * FROM registrations WHERE telegram_id=? AND status!='rejected'",(int(value),),db_path)
+    return _one("SELECT * FROM registrations WHERE lower(telegram_username)=lower(?) AND status!='rejected'",(value,),db_path)
+
+def rename_player(telegram_id: int, new_nick: str, db_path: Path | None = None) -> tuple[bool,str]:
+    init_db(db_path)
+    try:
+        with closing(get_conn(db_path)) as conn:
+            cur=conn.execute("UPDATE registrations SET minecraft_nick=?, login_changed_at=datetime('now') WHERE telegram_id=? AND status='approved'",(new_nick,telegram_id)); conn.commit()
+            return (cur.rowcount==1,"ok" if cur.rowcount==1 else "not_approved")
+    except sqlite3.IntegrityError: return False,"taken"
+
+def change_password(telegram_id: int,password: str,db_path: Path | None = None) -> bool:
+    return _exec("UPDATE registrations SET password=?, password_changed_at=datetime('now') WHERE telegram_id=? AND status='approved'",(password,telegram_id),db_path)==1
+
+def cooldown_remaining(telegram_id: int,field: str,db_path: Path | None = None) -> int:
+    col="login_changed_at" if field=="login" else "password_changed_at"
+    row=_one(f"SELECT CAST(MAX(0,604800-(strftime('%s','now')-strftime('%s',{col}))) AS INTEGER) seconds FROM registrations WHERE telegram_id=?",(telegram_id,),db_path)
+    return int(row["seconds"] or 0) if row else 0
+
+def block_for(reg_id:int,admin_id:int,duration_sql:str,reason:str|None=None,db_path:Path|None=None)->bool:
+    return _exec("UPDATE registrations SET status='blocked',blocked_until=datetime('now',?),blocked_by=?,block_reason=?,restore_status=NULL,expiry_notified=0 WHERE id=? AND status IN ('approved','blocked')",(duration_sql,str(admin_id),reason,reg_id),db_path)==1
+
+def active_blocks(db_path:Path|None=None)->list:
+    init_db(db_path)
+    with closing(get_conn(db_path)) as conn:
+        conn.execute("UPDATE registrations SET status='approved',blocked_until=NULL,restore_status=NULL,expiry_notified=1 WHERE status='blocked' AND blocked_until<=datetime('now')")
+        conn.commit()
+        return conn.execute("SELECT * FROM registrations WHERE status='blocked' AND blocked_until>datetime('now') ORDER BY blocked_until").fetchall()
+
+def create_ticket(telegram_id:int,username:str|None,nick:str|None,message:str,db_path:Path|None=None)->int:
+    init_db(db_path)
+    with closing(get_conn(db_path)) as conn:
+        cur=conn.execute("INSERT INTO support_tickets(telegram_id,telegram_username,minecraft_nick,message) VALUES(?,?,?,?)",(telegram_id,username,nick,message)); tid=cur.lastrowid
+        conn.execute("INSERT INTO support_messages(ticket_id,sender_id,is_admin,message) VALUES(?,?,0,?)",(tid,telegram_id,message)); conn.commit(); return int(tid)
+
+def get_ticket(ticket_id:int,db_path:Path|None=None): return _one("SELECT * FROM support_tickets WHERE id=?",(ticket_id,),db_path)
+def add_ticket_message(ticket_id:int,sender_id:int,is_admin:bool,message:str,db_path:Path|None=None)->bool:
+    init_db(db_path)
+    with closing(get_conn(db_path)) as conn:
+        t=conn.execute("SELECT status FROM support_tickets WHERE id=?",(ticket_id,)).fetchone()
+        if not t or t['status']!='open': return False
+        conn.execute("INSERT INTO support_messages(ticket_id,sender_id,is_admin,message) VALUES(?,?,?,?)",(ticket_id,sender_id,int(is_admin),message)); conn.execute("UPDATE support_tickets SET updated_at=datetime('now') WHERE id=?",(ticket_id,)); conn.commit(); return True
+
+def close_ticket(ticket_id:int,db_path:Path|None=None)->bool:
+    return _exec("UPDATE support_tickets SET status='closed',updated_at=datetime('now') WHERE id=? AND status='open'",(ticket_id,),db_path)==1
